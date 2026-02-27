@@ -39,7 +39,17 @@ If a future markitdown release drops the magika dep, revert to `MarkItDown().con
 
 ## Pyodide init (index.html)
 
-Packages installed via micropip at page load: `pdfminer.six`, `python-docx`, `python-pptx`, `openpyxl`.
+Packages installed via micropip at page load: `python-docx`, `python-pptx`, `openpyxl`.
+PDF is handled entirely by **pdf.js** (pdfjs-dist@3.11.174) in JavaScript — no Pyodide needed for PDFs.
+Pyodide handles only DOCX, PPTX, XLSX, TXT.
+
+## PDF conversion (index.html — pdf.js)
+
+pdf.js `getTextContent()` per page → items with `{text, x, y, size}`.
+Pipeline: group items into lines by Y-tolerance → group lines into paragraphs by vertical gap → join with de-hyphenation → detect headings by median font size → detect bullets.
+Font size: `item.height > 0 ? item.height : Math.abs(item.transform[3])`.
+Y-flip: `vp.height - item.transform[5]` converts PDF bottom-left origin to top-down.
+Body size = median of all char sizes across the doc.
 First load ~20–30s (CDN download + install). Subsequent loads are fast (browser cache).
 All conversion runs client-side — no data leaves the browser.
 

@@ -6,6 +6,7 @@
   <title>file-to-md</title>
   <script src="https://cdn.jsdelivr.net/pyodide/v0.27.3/full/pyodide.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
   <style>
     :root {
       --navy:       #0C2340;
@@ -365,6 +366,101 @@
   </div>
 
   <script>
+    // --- PDF.js setup ---
+    pdfjsLib.GlobalWorkerOptions.workerSrc =
+      'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+
+    function _pdfGroupLines(items, tol) {
+      if (!items.length) return [];
+      const sorted = [...items].sort((a, b) => a.y - b.y || a.x - b.x);
+      const lines = [];
+      let cy = sorted[0].y, cl = [];
+      for (const it of sorted) {
+        if (it.y - cy > tol) {
+          if (cl.length) lines.push({ y: cy, items: cl.sort((a, b) => a.x - b.x) });
+          cy = it.y; cl = [it];
+        } else { cl.push(it); }
+      }
+      if (cl.length) lines.push({ y: cy, items: cl.sort((a, b) => a.x - b.x) });
+      return lines;
+    }
+
+    function _pdfGroupParas(lines, lineH) {
+      if (!lines.length) return [];
+      const paras = []; let cp = [lines[0]];
+      for (let i = 1; i < lines.length; i++) {
+        if (lines[i].y - lines[i - 1].y > lineH * 1.5) { paras.push(cp); cp = [lines[i]]; }
+        else cp.push(lines[i]);
+      }
+      paras.push(cp);
+      return paras;
+    }
+
+    async function convertPdfWithPdfJs(file) {
+      const BULLETS = ['•', '·', '◦', '▪', '▸', '►', '→'];
+      const data = new Uint8Array(await file.arrayBuffer());
+      const pdfDoc = await pdfjsLib.getDocument({ data }).promise;
+
+      const allLines = [], allSizes = [];
+
+      for (let p = 1; p <= pdfDoc.numPages; p++) {
+        const page = await pdfDoc.getPage(p);
+        const vp   = page.getViewport({ scale: 1 });
+        const tc   = await page.getTextContent();
+
+        const items = tc.items
+          .filter(it => it.str && it.str.trim())
+          .map(it => ({
+            text: it.str,
+            x:    it.transform[4],
+            y:    vp.height - it.transform[5],  // flip to top-down
+            size: (it.height > 0 ? it.height : Math.abs(it.transform[3])) || 12,
+          }));
+
+        allSizes.push(...items.map(i => i.size).filter(s => s > 2));
+        allLines.push(..._pdfGroupLines(items, 3));
+      }
+
+      const sorted = [...allSizes].sort((a, b) => a - b);
+      const bodySize = sorted[Math.floor(sorted.length / 2)] || 12;
+      const lineH    = bodySize * 1.4;
+
+      const parts = [];
+      for (const para of _pdfGroupParas(allLines, lineH)) {
+        const sizes = para.flatMap(l => l.items.map(i => i.size)).filter(s => s > 2);
+        const avgSz = sizes.length ? sizes.reduce((a, b) => a + b) / sizes.length : bodySize;
+
+        // Join lines with de-hyphenation
+        let text = '';
+        for (const line of para) {
+          const lt = line.items.map(i => i.text).join('').trimEnd();
+          if (!text)                             { text = lt; }
+          else if (text.endsWith('-') && /^[a-z]/.test(lt)) { text = text.slice(0, -1) + lt; }
+          else                                   { text = text + ' ' + lt; }
+        }
+        text = text.trim();
+        if (!text) continue;
+
+        // Headings by font size
+        if (avgSz >= bodySize * 1.5)  { parts.push('# '   + text, ''); continue; }
+        if (avgSz >= bodySize * 1.25) { parts.push('## '  + text, ''); continue; }
+        if (avgSz >= bodySize * 1.1)  { parts.push('### ' + text, ''); continue; }
+
+        // Bullet / numbered list
+        let out = text;
+        for (const b of BULLETS) {
+          if (text.startsWith(b + ' ') || text.startsWith(b + '\t')) {
+            out = '- ' + text.slice(b.length).trim(); break;
+          }
+        }
+        if (out === text && /^[-–—]\s/.test(text)) out = '- ' + text.slice(1).trim();
+
+        parts.push(out, '');
+      }
+
+      return parts.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    }
+
     // --- DOM refs ---
     const dropZone      = document.getElementById('drop-zone');
     const fileInput     = document.getElementById('file-input');
@@ -392,10 +488,12 @@
         // markitdown now hard-depends on magika (Google ML file detector) which
         // requires onnxruntime at class-definition time — impossible to stub in WASM.
         // We call the underlying format libraries directly instead.
+        // PDF is handled by pdf.js (pure JS, no Pyodide needed).
+        // Pyodide only needs to handle DOCX, PPTX, XLSX, TXT.
         await pyodide.runPythonAsync(`
 import micropip, sys
 
-for _pkg in ['pdfminer.six', 'python-docx', 'python-pptx', 'openpyxl']:
+for _pkg in ['python-docx', 'python-pptx', 'openpyxl']:
     try:
         await micropip.install(_pkg)
     except Exception as _e:
@@ -405,10 +503,6 @@ for _pkg in ['pdfminer.six', 'python-docx', 'python-pptx', 'openpyxl']:
         setPhase('Initializing converter\u2026', false);
         await pyodide.runPythonAsync(`
 import os
-
-def _pdf_to_md(path):
-    from pdfminer.high_level import extract_text
-    return extract_text(path) or ''
 
 def _docx_to_md(path):
     from docx import Document
@@ -479,7 +573,6 @@ def _txt_to_md(path):
         return f.read()
 
 _CONVERTERS = {
-    'pdf':  _pdf_to_md,
     'docx': _docx_to_md,
     'pptx': _pptx_to_md,
     'xlsx': _xlsx_to_md,
@@ -549,7 +642,7 @@ def convert_file(filename, data):
 
     // --- File handling ---
     async function handleFiles(fileList) {
-      if (!fileList || fileList.length === 0 || !pyodide) return;
+      if (!fileList || fileList.length === 0) return;
       const files = Array.from(fileList);
 
       // Create placeholder cards immediately
@@ -559,11 +652,20 @@ def convert_file(filename, data):
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
         const card = cards[i];
+        const ext  = file.name.split('.').pop().toLowerCase();
         try {
-          const bytes = new Uint8Array(await file.arrayBuffer());
-          pyodide.globals.set('_fname', file.name);
-          pyodide.globals.set('_fdata', bytes);
-          const markdown = await pyodide.runPythonAsync('convert_file(_fname, _fdata)');
+          let markdown;
+          if (ext === 'pdf') {
+            // PDF → pdf.js (pure JS, no Pyodide)
+            markdown = await convertPdfWithPdfJs(file);
+          } else {
+            // DOCX / PPTX / XLSX / TXT → Pyodide
+            if (!pyodide) throw new Error('Converter not ready — please wait for initialization');
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            pyodide.globals.set('_fname', file.name);
+            pyodide.globals.set('_fdata', bytes);
+            markdown = await pyodide.runPythonAsync('convert_file(_fname, _fdata)');
+          }
           const item = {
             filename: file.name,
             markdown,
